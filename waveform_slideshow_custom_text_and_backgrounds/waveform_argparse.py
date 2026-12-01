@@ -171,6 +171,10 @@ class Settings:
     # (start, end, image dir) per --multi-text entry with "imgs": slides shown
     # in that range come from that directory instead of --images
     image_ranges: tuple
+    # (global start frame, length in frames) per slide. Slides overlap by the
+    # fade; all are --seconds-per-image long except the --multi-text intro.
+    slide_plan: tuple
+    intro_slides: int           # leading slides that show the --images intro
     glass_inset: int            # glass: gap to the left/right/bottom frame edges (px)
     glass_radius: int           # glass: corner radius (px), 0 = capsule
     glass_refraction: int       # glass: max lens displacement at the edge (px)
@@ -241,8 +245,12 @@ class Settings:
 
     @property
     def frames_per_image(self) -> int:
-        """Frames per slide; matches `-loop 1 -t <seconds>` (all frames with pts < duration)."""
+        """Frames of a regular slide."""
         return max(1, ceil(self.seconds_per_image * FPS - 1e-9))
+
+    def slide_frames(self, j: int) -> int:
+        """Frames of slide j."""
+        return self.slide_plan[j][1]
 
 
 # --------------------------------------------------------------------------- #
@@ -349,27 +357,51 @@ def ffprobe_duration(path: str) -> float:
 # Timing math
 # --------------------------------------------------------------------------- #
 
-def slides_needed_for_audio(audio_duration: float, seconds_per_image: float, fade_duration: float) -> int:
-    """
-    Number of slides needed so the xfade chain lasts at least audio_duration.
+def plan_slides(duration: float, spi: float, fade: float,
+                intro: Optional[tuple] = None) -> tuple:
+    """(start frame, length in frames) of every slide, enough to cover `duration`.
 
-    Total duration for n slides:
-        D + (n - 1) * (D - T)
-    where:
-        D = seconds_per_image
-        T = fade_duration
-    """
-    if seconds_per_image <= 0:
-        return 1
+    intro = (from_s, to_s, n): the first n slides share the time between from_s
+    (the title card starts to leave) and to_s (the first --multi-text image range
+    begins) in equal parts; the first of them also shows from 0 (behind the title
+    card). Each later slide starts fading in at a part boundary, so the next one
+    begins exactly at to_s. Regular --seconds-per-image slides follow from to_s."""
+    L = max(1, ceil(spi * FPS - 1e-9))
+    overlap = L - int((spi - fade) * FPS + 0.5)     # frames two neighbouring slides are blended
+    total = ceil(duration * FPS - 1e-9)
+    plan, origin = [], 0
+    if intro:
+        a, b, n = intro[0] * FPS, intro[1] * FPS, intro[2]
+        starts = [0] + [int(a + k * (b - a) / n + 0.5) for k in range(1, n)]
+        origin = int(b + 0.5)
+        for k, st in enumerate(starts):
+            nxt = starts[k + 1] if k + 1 < n else origin
+            plan.append((st, nxt - st + overlap))
+    k = 0
+    while not plan or plan[-1][0] + plan[-1][1] < total:
+        plan.append((origin + int(k * (spi - fade) * FPS + 0.5), L))
+        k += 1
+    return tuple(plan)
 
-    step = seconds_per_image - fade_duration
-    if step <= 0:
-        return max(1, int(ceil(audio_duration / seconds_per_image)))
 
-    if audio_duration <= seconds_per_image:
-        return 1
-
-    return max(1, 1 + int(ceil((audio_duration - seconds_per_image) / step)))
+def intro_plan(n_images: int, title_card: bool, card_hold: float, image_ranges: tuple, fade: float):
+    """--multi-text intro: the --images photos between the title card leaving and
+    the first image range. Returns (from_s, to_s, n) or None."""
+    if not n_images or not image_ranges:
+        return None
+    a = card_hold if title_card else 0.0
+    b = min(r[0] for r in image_ranges)
+    if b - a <= 0:
+        print(f"Warning: the first --multi-text image range starts at {b:g}s, before the title card "
+              f"leaves ({a:g}s); --images are not shown as an intro")
+        return None
+    # each photo needs time to fade in and still be seen on its own
+    n = min(n_images, max(1, int((b - a) / (2 * fade)))) if fade > 0 else n_images
+    if n < n_images:
+        print(f"Warning: only {n} of the {n_images} --images photos fit between {a:g}s and {b:g}s; "
+              "the rest are not shown in the intro")
+    print(f"Intro: {n} photo(s) from --images, {(b - a) / n:.2f}s each, {a:g}s-{b:g}s")
+    return a, b, n
 
 
 # --------------------------------------------------------------------------- #
@@ -492,18 +524,30 @@ def prepare_slides(src_list: List[str], tmpdir: str, s: Settings) -> List[str]:
 # Filtergraph builders
 # --------------------------------------------------------------------------- #
 
+def filter_value(v: str) -> str:
+    """Escape an option value for an FFmpeg filtergraph. The graph is parsed
+    twice: once as a whole (where ' , ; [ ] are special) and once per filter's
+    option list (where ' and : are). Quotes alone only protect the first pass,
+    so e.g. text='ASHES: X' broke at the colon; this escapes for both passes."""
+    for ch in "\\':":           # option level
+        v = v.replace(ch, "\\" + ch)
+    for ch in "\\'[],;":       # graph level
+        v = v.replace(ch, "\\" + ch)
+    return v
+
+
 def escape_drawtext_text(s: str) -> str:
-    return s.replace("\\", "\\\\").replace("'", "\\'").replace("%", "%%")
+    """drawtext `text` value: %% for drawtext's own %{...} expansion, then filter_value."""
+    return filter_value(s.replace("%", "%%"))
 
 
 def build_drawtext_options(text: str, size: int, fontfile: str, y_pos, alpha: str = "",
                            border: int = TEXT_BORDER) -> str:
     parts = []
     if fontfile:
-        escaped_font = fontfile.replace("'", "\\'")
-        parts.append(f"fontfile='{escaped_font}'")
+        parts.append(f"fontfile={filter_value(fontfile)}")
     parts += [
-        f"text='{escape_drawtext_text(text)}'",
+        f"text={escape_drawtext_text(text)}",
         f"fontcolor={TEXT_COLOR}",
         f"fontsize={size}",
         "x=(w-text_w)/2",
@@ -692,8 +736,10 @@ def zoom_filters(s: Settings, j: int = 0) -> str:
     once per slide; zoompan (d=frames) then emits every frame from it.
     """
     target = s.zoom_end_percent / 100.0
-    frames = s.frames_per_image
-    span = max(1, int(round(s.seconds_per_image * FPS)))
+    frames = s.slide_frames(j)
+    # Same camera speed on every slide (shorter intro slides just move less);
+    # a longer slide spreads the move over its whole length.
+    span = max(1, int(round(s.seconds_per_image * FPS)), frames)
     inc = (target - 1.0) / span
     progress = f"min(on/{span},1)"
     kind = slide_motion(j, s)
@@ -717,10 +763,10 @@ def zoom_filters(s: Settings, j: int = 0) -> str:
     )
 
 
-def hold_filters(s: Settings) -> str:
-    """Filter chain that repeats ONE still frame for frames_per_image frames
+def hold_filters(s: Settings, j: int = 0) -> str:
+    """Filter chain that repeats ONE still frame for slide j's length
     (no re-decoding; frames are reference-counted copies)."""
-    return f"loop=loop={s.frames_per_image - 1}:size=1,settb=1/{FPS},setpts=N"
+    return f"loop=loop={s.slide_frames(j) - 1}:size=1,settb=1/{FPS},setpts=N"
 
 
 def xfade_chain(in_labels: List[str], offsets_frames: List[int], names: List[str],
@@ -758,20 +804,20 @@ def build_slideshow_filter(first_slide: int, n_slides: int, s: Settings, out_lab
     only the overlapping tail/head go through xfade, the bodies are
     concatenated untouched (no chroma round trip, so they are also sharper).
     Transition frames are bit-identical to the full-clip xfade chain."""
-    L = s.frames_per_image
+    Ls = [s.slide_frames(first_slide + i) for i in range(n_slides)]
     origin = slide_start_frame(first_slide, s)
     starts = [slide_start_frame(first_slide + i, s) - origin for i in range(n_slides)]
     # overlap[k] = frames during which slide k-1 and slide k are blended
-    overlap = [0] + [starts[k - 1] + L - starts[k] for k in range(1, n_slides)]
+    overlap = [0] + [starts[k - 1] + Ls[k - 1] - starts[k] for k in range(1, n_slides)]
 
     clip = [
         f"[{i}:v]format=yuv420p,setsar=1,"
-        f"{zoom_filters(s, first_slide + i) if s.zoom_enabled else hold_filters(s)},format=yuv420p,"
-        f"trim=duration={s.seconds_per_image:.6f}"
+        f"{zoom_filters(s, first_slide + i) if s.zoom_enabled else hold_filters(s, first_slide + i)},"
+        f"format=yuv420p,trim=end_frame={Ls[i]}"
         for i in range(n_slides)
     ]
     names = [transition_for(first_slide + k, s) for k in range(1, n_slides)]
-    if n_slides > 1 and not all(1 <= ov < L // 2 for ov in overlap[1:]):
+    if n_slides > 1 and not all(1 <= overlap[k] < min(Ls[k - 1], Ls[k]) // 2 for k in range(1, n_slides)):
         # Degenerate fades (≈0 or longer than half a slide): use the plain chain.
         parts = [f"{c}[v{i}]" for i, c in enumerate(clip)]
         parts += xfade_chain([f"v{i}" for i in range(n_slides)], starts[1:], names, s, out_label)
@@ -793,9 +839,9 @@ def build_slideshow_filter(first_slide: int, n_slides: int, s: Settings, out_lab
             parts.append(f"{clip[k]},split={len(outs)}" + "".join(f"[{o}{k}s]" for o in outs))
             if head:
                 parts.append(piece(f"h{k}s", 0, head, f"h{k}"))
-            parts.append(piece(f"b{k}s", head, L - tail, f"b{k}"))
+            parts.append(piece(f"b{k}s", head, Ls[k] - tail, f"b{k}"))
             if tail:
-                parts.append(piece(f"t{k}s", L - tail, L, f"t{k}"))
+                parts.append(piece(f"t{k}s", Ls[k] - tail, Ls[k], f"t{k}"))
         if k > 0:
             parts.append(
                 f"[t{k - 1}][h{k}]xfade=transition={names[k - 1]}:duration={s.fade_dur:.6f}:offset=0,"
@@ -1152,8 +1198,8 @@ class Segment:
 
 
 def slide_start_frame(j: int, s: Settings) -> int:
-    """Global frame where slide j starts fading in (xfade offsets round to the nearest frame)."""
-    return int(j * (s.seconds_per_image - s.fade_dur) * FPS + 0.5)
+    """Global frame where slide j starts fading in."""
+    return s.slide_plan[j][0]
 
 
 def segment_count(n_slides: int, max_per_segment: int, n_workers: int) -> int:
@@ -1643,13 +1689,13 @@ def parse_args():
     p.add_argument("--glass-blur", type=float, default=None, help="--bar-style glass: blur (gaussian sigma) of the content seen through the glass; Liquid Glass is mostly clear (default: 4 at 1080p; Scaled with the output height (value given is for 1080p))")
     p.add_argument("--glass-tint-alpha", type=float, default=0.6, help="--bar-style glass: opacity of --bar-tint over the glass (default: 0.6)")
     p.add_argument("--bar-slide-in-delay", type=float, default=None, help="Seconds before the bar slides up into view (default: 3, or --title-card-duration when a title card is used)")
-    p.add_argument("--bar-visible-duration", type=float, default=30.0, help="Seconds the bar remains visible before sliding back down (default: 30)")
+    p.add_argument("--bar-visible-duration", type=float, default=30.0, help="Seconds the bar remains visible before sliding back down (default: 30); with --multi-text the maximum per range")
     p.add_argument("--bar-slide-duration", type=float, default=1.0, help="Duration of each slide animation in seconds, both in and out (default: 1)")
     p.add_argument("--zoom", action=argparse.BooleanOptionalAction, default=True, help="Slow Ken Burns zoom-in toward the center of each image during its display time (default: on; --no-zoom disables)")
     p.add_argument("--zoom-end-percent", type=float, default=105.0, help="On-screen scale of the image on its last frame before the transition, in percent (100 = no zoom, 110 = zoomed in 10%%). Only used with --zoom.")
     p.add_argument("--zoom-supersample", type=int, default=6, help="Supersample factor for the zoom stage: higher = smoother motion (less 1px stepping), but slower and more memory. Try 6-8 for short/aggressive zooms or low resolutions; 1-2 to render faster. The enlarged frame is capped at 7680px wide, but outputs up to 1440p always get at least 4x (an explicit lower value is honoured). Only used with --zoom. (default: 6)")
     p.add_argument("--text", default="", help="Text to display centered in bottom bar")
-    p.add_argument("--multi-text", default="", help="JSON file with several bar appearances, each with its own text: [{\"text\": \"...\", \"start\": \"44s\", \"end\": \"74s\"}, ...]. The bar slides in at start and is gone again at end (times: seconds, \"44s\", \"1m14s\" or \"1:14\"). Optional \"imgs\": a directory whose images are shown during that range instead of --images (missing or empty = --images). Replaces --text, --bar-slide-in-delay and --bar-visible-duration")
+    p.add_argument("--multi-text", default="", help="JSON file with several bar appearances, each with its own text: [{\"text\": \"...\", \"start\": \"44s\", \"end\": \"74s\"}, ...]. The bar slides in at start and is gone again at end (times: seconds, \"44s\", \"1m14s\" or \"1:14\"). Optional \"imgs\": a directory whose images are shown during that range instead of --images (missing or empty = --images). The bar stays at most --bar-visible-duration in each range (shorter ranges: until end). Replaces --text and --bar-slide-in-delay")
     p.add_argument("--text-size", type=int, default=None, help="Font size for bottom bar text (default: 114 at 1080p; Scaled with the output height (value given is for 1080p); shrunk to fit the bar if needed)")
     p.add_argument("--font", default="/Library/Fonts/BebasNeue-Regular.ttf", help="Optional font file path for drawtext")
     p.add_argument("--fade-name", default="mix", help="Transition between slides: 'mix' (default; a calm transition picked per slide: " + ", ".join(CALM_TRANSITIONS) + "), one FFmpeg xfade name (e.g. fade, wipeleft, circleopen) or a comma-separated list to pick from")
@@ -1846,7 +1892,8 @@ def resolve_bitrate(bitrate: Optional[str], height: int) -> Optional[str]:
     return next(b for min_h, b in AUTO_BITRATES if height >= min_h)
 
 
-def make_settings(args, audio_duration: float) -> Settings:
+def make_settings(args, audio_duration: float, n_intro_images: int = 0) -> Settings:
+    """n_intro_images: photos directly in --images, shown as the --multi-text intro."""
     px_scale = args.height / REFERENCE_HEIGHT
     resolve_scaled_defaults(args, px_scale)
     fade_dur = args.fade_duration
@@ -1875,6 +1922,11 @@ def make_settings(args, audio_duration: float) -> Settings:
         if args.bar_slide_in_delay is not None:
             print("Warning: --multi-text given; --bar-slide-in-delay is ignored")
         windows, image_ranges = load_bar_windows(args.multi_text, audio_duration)
+        # The bar stays fully visible at most --bar-visible-duration per chapter
+        # (it slides in at start, out after that, or at end for shorter chapters);
+        # the chapter's images keep their whole range.
+        if V >= 0:
+            windows = tuple((a, min(b, a + 2 * max(0.0, S) + V), t) for a, b, t in windows)
     elif S > 0:
         windows = ((bar_delay, bar_delay + 2 * S + V, args.text),)
     else:   # static bar for the whole video
@@ -1886,6 +1938,10 @@ def make_settings(args, audio_duration: float) -> Settings:
     text_gap = max(1, round(TEXT_MIN_GAP * px_scale))
     layout = tuple(fit_bar_text(text, args.text_size, args.font, text_bar_h, text_border, text_gap)
                    for _, _, text in windows)
+
+    intro = intro_plan(n_intro_images, bool(args.title_card), max(0.0, args.title_card_duration),
+                       image_ranges, fade_dur) if args.multi_text else None
+    slide_plan = plan_slides(audio_duration, args.seconds_per_image, fade_dur, intro)
 
     transitions = ([t.strip() for t in args.fade_name.split(",") if t.strip()]
                    if args.fade_name != "mix" else list(CALM_TRANSITIONS))
@@ -1905,7 +1961,7 @@ def make_settings(args, audio_duration: float) -> Settings:
         bar_tint_alpha=args.bar_tint_alpha, bar_slide_in_delay=bar_delay,
         bar_visible_duration=args.bar_visible_duration, bar_slide_duration=args.bar_slide_duration,
         bar_windows=windows, bar_text_layout=layout, multi_text=bool(args.multi_text),
-        image_ranges=image_ranges,
+        image_ranges=image_ranges, slide_plan=slide_plan, intro_slides=intro[2] if intro else 0,
         glass_inset=max(0, args.glass_inset), glass_radius=max(0, args.glass_radius),
         glass_refraction=max(0, min(127, args.glass_refraction)), glass_blur=max(0.0, args.glass_blur),
         glass_tint_alpha=max(0.0, min(1.0, args.glass_tint_alpha)),
@@ -1932,7 +1988,7 @@ def choose_slide_images(default_images: List[str], needed: int, s: Settings) -> 
     used = set()
     chosen = []
     for j in range(needed):
-        mid = slide_start_frame(j, s) / FPS + s.seconds_per_image / 2.0
+        mid = (slide_start_frame(j, s) + s.slide_frames(j) / 2.0) / FPS
         k = next((k for k, (a, b, _) in enumerate(s.image_ranges) if a <= mid < b), None)
         if k is None:
             key, pool = None, default_images
@@ -1955,6 +2011,7 @@ def main():
     validate_inputs(args)
 
     images = gather_images(args.images)
+    n_intro = len(images)       # photos directly in --images (not in subfolders)
     if not images:
         # e.g. --images imgs with one subfolder per --multi-text range: the slides
         # outside the ranges then cycle through the images of all subfolders.
@@ -1973,9 +2030,8 @@ def main():
     except Exception as e:
         die(f"Could not determine audio duration: {e}")
 
-    s = make_settings(args, audio_duration)
-    needed = slides_needed_for_audio(audio_duration, s.seconds_per_image, s.fade_dur)
-    chosen = choose_slide_images(images, needed, s)
+    s = make_settings(args, audio_duration, n_intro)
+    chosen = choose_slide_images(images, len(s.slide_plan), s)
 
     tmpdir = tempfile.mkdtemp(prefix="wave_slides_")
     try:
