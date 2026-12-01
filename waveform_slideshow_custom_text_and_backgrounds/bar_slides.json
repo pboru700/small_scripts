@@ -1,0 +1,38 @@
+[
+    {
+        "text": "-60",
+        "start": "19s",
+        "end": "3m24ss",
+        "imgs": "imgs/-60"
+    },
+    {
+        "text": "Prague Unseen",
+        "start": "3m25s",
+        "end": "5m41s",
+        "imgs": "imgs/prague_unseen"
+    },
+    {
+        "text": "The Great Library",
+        "start": "5m42s",
+        "end": "7m42s",
+        "imgs": "imgs/the_great_library"
+    },
+    {
+        "text": "ASHES: Blackout Protocol",
+        "start": "7m43s",
+        "end": "8m59s",
+        "imgs": "imgs/ashes_blackout_protocol"
+    },
+    {
+        "text": "Queen Alice",
+        "start": "9m",
+        "end": "10m37s",
+        "imgs": "imgs/queen_alice"
+    },
+    {
+        "text": "Carl von Linne",
+        "start": "10m38s",
+        "end": "12m15s",
+        "imgs": "imgs/carl_von_linne"
+    }
+]

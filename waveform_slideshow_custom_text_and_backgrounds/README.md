@@ -23,11 +23,13 @@
 - Hardware encoding on macOS (VideoToolbox), chosen automatically
 - Parallel rendering across all CPU cores
 - Audio clean-up (on by default): rumble high-pass, optional denoise, loudness normalisation to -14 LUFS for the video (YouTube's playback level) and -16 LUFS for the saved podcast copy, -1 dBTP; also available standalone as `enhance_audio.py`
+- Optional speech repair (`--audio-repair`): removes USB whine (1 kHz + harmonics), mains hum and broadband noise before the clean-up; also available standalone as `usun_pisk.py`
 
 ## Requirements
 - Python 3.9+ (standard library only)
 - FFmpeg and FFprobe in `PATH`
 - macOS `sips` (built in), only for `.heic` images
+- Only for `--audio-repair` / `usun_pisk.py`: `pip install numpy scipy soundfile`
 
 ```bash
 brew install ffmpeg
@@ -115,7 +117,7 @@ The look is applied to the slides only, so the bar, text, logo and title card ke
 | `--bar-visible-duration` | `30` | Seconds the bar stays fully visible before sliding down. |
 | `--bar-slide-duration` | `1` | Length of each slide animation. `0` keeps the bar static for the whole video. |
 | `--text` | empty | Text centered in the bar (color `#ffb000` with a 6 px black outline). |
-| `--multi-text` | none | JSON file with several bar appearances, each with its own text (example: `bar_slide_timings.json`). The bar starts sliding in at `start` and is fully gone at `end`; the slide is shortened if a range is shorter than two `--bar-slide-duration`s. Times: `44`, `"44s"`, `"1m14s"` or `"1:14"`. Ranges must not overlap; parts past the end of the audio are dropped or shortened. Replaces `--text`, `--bar-slide-in-delay` and `--bar-visible-duration`. |
+| `--multi-text` | none | JSON file with several bar appearances, each with its own text (example: `bar_slide_timings_example.json`). The bar starts sliding in at `start` and is fully gone at `end`; the slide is shortened if a range is shorter than two `--bar-slide-duration`s. Times: `44`, `"44s"`, `"1m14s"` or `"1:14"`. Ranges must not overlap; parts past the end of the audio are dropped or shortened. Optional `"imgs"`: a directory (relative to the current directory or the JSON file) whose images are shown during that range instead of `--images`; missing or `""` means `--images`. A slide belongs to the range its middle falls in, so slide changes don't line up exactly with `start`/`end`. Replaces `--text`, `--bar-slide-in-delay` and `--bar-visible-duration`. |
 | `--text-size` | `114` at 1080p | Font size (152 at 1440p). The text (with its outline) is centred on the bar; if it would come closer than 6 px to the bar's top or bottom edge, the size is reduced until it fits (checked per text, a message is printed). |
 | `--font` | `/Library/Fonts/BebasNeue-Regular.ttf` | Font file for the text. |
 | `--logo` | none | Logo image (PNG with transparency recommended). Transparent margins are trimmed automatically. It is centred vertically on the bar (at its resting position) at the left edge. Empty or a missing file: no logo (a missing file prints a warning). |
@@ -148,6 +150,8 @@ Without a bar (`--bar-height 0`) the card glides to the bottom edge and fades ou
 | `--audio-denoise` | `off` | `light` / `strong` (FFmpeg `afftdn`) or `rnn` (`arnndn`, needs `--audio-rnn-model`). |
 | `--audio-rnn-model` | none | RNNoise `.rnnn` model, e.g. from [rnnoise-models](https://github.com/GregorR/rnnoise-models). |
 | `--audio-bitrate` | `256k` | AAC bitrate of the video's audio track. |
+| `--audio-repair` / `--no-audio-repair` | off | Run [`usun_pisk.py`](#speech-repair-usun_piskpy) on the audio first (whine, mains hum, noise), then `--audio-enhance` as usual. Meant for speech, not music. Needs numpy, scipy and soundfile. Works with `--no-audio-enhance` too (the repaired copy is then saved to `--audio-save`). |
+| `--audio-repair-*` | see `usun_pisk.py` | Every `usun_pisk.py` option with this prefix, e.g. `--audio-repair-siec 60` (US mains), `--audio-repair-redukcja 0` (no broadband denoise), `--audio-repair-f0 2000`. |
 | `--audio-save` | `<audio>_enhanced.<ext>` | The processed audio is always saved (with `--audio-enhance`), by default next to `--audio` with an `_enhanced` suffix, e.g. `odcinek.wav` → `odcinek_enhanced.wav`, ready for a Spotify upload. Pass a path (`.wav`, `.flac`, `.mp3`, `.m4a`) to save it elsewhere or in another format. An existing file is overwritten. |
 
 ### Encoding and performance
@@ -164,7 +168,7 @@ Without a bar (`--bar-height 0`) the card glides to the bottom edge and fades ou
 ## How it works
 1. **Prepare slides (parallel).** For every unique image, one ffmpeg run composes a "contain"-scaled foreground over a stretched, blurred background (in RGB; alpha is dropped), converts the result once, explicitly, to BT.709 limited range, applies the color grade and vignette, and stores it as a lossless slide still. There are no lossy intermediate files. HEIC files are first converted with `sips`. The title card is pre-scaled once.
 2. **Render segments (parallel).** The timeline is split into segments, at least one per worker. Each ffmpeg process reads its slides as single frames, so decoding and zoom supersampling happen once per slide, not once per frame. It then zooms, crossfades, adds the bar, text, logo and (in the first segments only) the title card, and encodes with the final settings. Segment boundaries sit just after a crossfade has finished, so the cuts are invisible.
-3. **Audio.** Unless `--no-audio-enhance`, the track is cleaned up with `enhance_audio.py` (see below): once to `--audio-target-lufs` for the saved copy and once to `--audio-video-lufs` for the video.
+3. **Audio.** With `--audio-repair`, whine/hum/noise are removed first (`usun_pisk.py`). Unless `--no-audio-enhance`, the track is cleaned up with `enhance_audio.py` (see below): once to `--audio-target-lufs` for the saved copy and once to `--audio-video-lufs` for the video.
 4. **Join.** Segments are concatenated without re-encoding (`-c copy`) together with the audio track. The output is cut to the audio length.
 
 The audio (clean-up, saving `_enhanced`, AAC 256 kb/s encoding) is processed in a background thread while the segments render, so it adds no time. On macOS the AAC encoder is Apple's AudioToolbox (`aac_at`), which is ~6x faster than FFmpeg's built-in `aac`.
@@ -185,6 +189,21 @@ python3 enhance_audio.py episode.wav episode.mp3 --target-lufs -14 --denoise lig
 3. **Loudness**: pass 1 measures EBU R128 loudness (`ebur128`), pass 2 applies one static gain to the target plus a 4×-oversampled limiter at the true-peak ceiling. The limiter only touches the loudest transients, so there is no pumping. If the result is more than 0.3 LU off target, the gain is corrected once.
 
 Output format follows the extension: `.wav`/`.flac` 24-bit lossless, `.mp3` 320 kb/s, `.m4a` AAC 256 kb/s (`--bitrate` overrides). Other flags match the `--audio-*` options above without the prefix, plus `--no-normalize`.
+
+## Speech repair (`usun_pisk.py`)
+Standalone script (also used by the video script with `--audio-repair`) for speech recordings with a USB whine, mains hum or hiss:
+
+```bash
+python3 usun_pisk.py nagranie.wav --tylko-analiza    # only report what was detected
+python3 usun_pisk.py nagranie.wav                    # -> nagranie_wyczyszczone.wav, same sample format
+python3 usun_pisk.py nagranie.wav --siec 60 --redukcja 18
+```
+
+1. **Whine**: narrow zero-phase notches on every harmonic of `--f0` (1 kHz) from `--min-freq` up, adaptive suppression of impulsive whine (`--impulsy`) and, where a 1–2 kHz residue still pokes through the voice, a brief ±50 Hz dip (`--przytnij`).
+2. **Mains hum**: 2 Hz-wide notches on 50 Hz (`--siec`) and harmonics up to 1 kHz, only where hum is found in the pauses.
+3. **Noise**: spectral subtraction with a noise profile taken from the quietest moments, limited to `--redukcja` dB (12).
+
+Digital silence (cuts, mutes) is restored from the original so the filters don't ring into it.
 
 ## Performance notes (Apple Silicon)
 - On a MacBook M2, a 9-minute video with 100 slides at 1080p renders in about 1.5 minutes. The 1440p default takes about 1.7x as long (2.25x the pixels for the encoder and the zoom).

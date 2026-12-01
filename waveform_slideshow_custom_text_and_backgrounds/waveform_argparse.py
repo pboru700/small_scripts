@@ -31,8 +31,9 @@ Pipeline:
      process reads its slides as single frames (decode + zoom supersampling
      happen once per slide, not per frame), animates and crossfades them,
      adds the bottom bar, text and logo, and encodes with the final settings.
-  3. Audio (optional, on by default): high-pass, optional denoise and loudness
-     normalisation via enhance_audio.py.
+  3. Audio (optional, on by default): optional whine/hum/noise repair via
+     usun_pisk.py (--audio-repair), then high-pass, optional denoise and
+     loudness normalisation via enhance_audio.py.
   4. Join: segments are concatenated without re-encoding and the audio added.
 """
 import argparse
@@ -167,6 +168,9 @@ class Settings:
     # ink (with outline) is centred on the bar and shrunk to fit if needed
     bar_text_layout: tuple
     multi_text: bool            # windows come from --multi-text (no title-card text fade)
+    # (start, end, image dir) per --multi-text entry with "imgs": slides shown
+    # in that range come from that directory instead of --images
+    image_ranges: tuple
     glass_inset: int            # glass: gap to the left/right/bottom frame edges (px)
     glass_radius: int           # glass: corner radius (px), 0 = capsule
     glass_refraction: int       # glass: max lens displacement at the edge (px)
@@ -1484,15 +1488,42 @@ def render_segments(segments: List[Segment], slides: List[str], tmpdir: str, s: 
         tasks.append((seg.index, cmd, out))
 
     print(f"Rendering {len(tasks)} segments with {n_workers} parallel workers...")
+    failed = []
     with ThreadPoolExecutor(max_workers=n_workers) as executor:
-        futures = {executor.submit(run_quiet, cmd): si for si, cmd, _ in tasks}
-        for done, future in enumerate(as_completed(futures), start=1):
-            si = futures[future]
+        futures = {executor.submit(run_quiet, cmd): (si, cmd) for si, cmd, _ in tasks}
+        done = 0
+        for future in as_completed(futures):
+            si, cmd = futures[future]
             rc, stderr = future.result()
             if rc != 0:
-                die(f"ffmpeg failed while rendering segment {si} (code {rc}):\n{stderr[-500:]}")
+                # Usually transient (e.g. the shared hardware encoder refusing a
+                # session); retried alone once the other segments are done.
+                print(f"Segment {si + 1} failed (ffmpeg code {rc}): {ffmpeg_error_summary(stderr)}; "
+                      "will retry it on its own")
+                failed.append((si, cmd))
+                continue
+            done += 1
             print(f"Segment {si + 1} done ({done}/{len(tasks)}).")
+    for si, cmd in failed:
+        print(f"Retrying segment {si + 1}...")
+        rc, stderr = run_quiet(cmd)
+        if rc != 0:
+            log = os.path.abspath(f"ffmpeg_segment_{si + 1}_error.log")
+            with open(log, "w") as f:
+                f.write(" ".join(cmd) + "\n\n" + stderr)
+            die(f"ffmpeg failed twice while rendering segment {si + 1} (code {rc}): "
+                f"{ffmpeg_error_summary(stderr)}\nFull ffmpeg command and output: {log}")
+        done += 1
+        print(f"Segment {si + 1} done ({done}/{len(tasks)}).")
     return [out for _, _, out in tasks]
+
+
+def ffmpeg_error_summary(stderr: str, max_lines: int = 6) -> str:
+    """The error lines of ffmpeg's output, without the (huge) filter graph it may echo."""
+    lines = [ln.strip() for ln in stderr.splitlines()
+             if re.search(r"error|failed|invalid|cannot|could not|not supported", ln, re.I)]
+    lines = [ln if len(ln) <= 300 else ln[:150] + " ... " + ln[-120:] for ln in lines]
+    return "\n".join(lines[-max_lines:]) or stderr[-300:]
 
 
 def join_segments(seg_paths: List[str], audio: str, out_path: str, tmpdir: str):
@@ -1535,19 +1566,37 @@ def render_video(slides: List[str], duration: float, tmpdir: str, s: Settings,
     return render_segments(segments, slides, tmpdir, s, n_workers, title_card, logo, glass)
 
 
+def repair_audio(args, tmpdir: str) -> str:
+    """Remove USB whine, mains hum and broadband noise with usun_pisk.py.
+    Returns a 32-bit float WAV in tmpdir (no clipping before normalisation)."""
+    import usun_pisk  # numpy/scipy/soundfile are needed only for --audio-repair
+    src = args.audio
+    try:
+        usun_pisk.sf.info(src)
+    except Exception:
+        # Formats libsndfile cannot read (e.g. m4a): decode with FFmpeg first.
+        src = os.path.join(tmpdir, "audio_decoded.wav")
+        enhance_audio.convert(args.audio, src)
+    out = os.path.join(tmpdir, "audio_repaired.wav")
+    print("Audio: repairing (whine / hum / noise)...")
+    usun_pisk.wyczysc_plik(src, out, usun_pisk.opcje_z_args(args, prefix="audio-repair-"))
+    return out
+
+
 def prepare_audio(args, tmpdir: str) -> str:
-    """Enhance (optional), save the processed copy and encode the video's AAC
-    track. Runs in a background thread while the video renders: the render is
-    limited by the hardware video encoder, so the CPU has room for this."""
-    audio = args.audio
+    """Repair (optional), enhance (optional), save the processed copy and encode
+    the video's AAC track. Runs in a background thread while the video renders:
+    the render is limited by the hardware video encoder, so the CPU has room for this."""
+    src = repair_audio(args, tmpdir) if args.audio_repair else args.audio
+    audio = src
+    save_path = args.audio_save or enhanced_audio_path(args.audio)
     if args.audio_enhance:
         # The saved copy (podcast / Spotify) is normalised to --audio-target-lufs;
         # the video's track to --audio-video-lufs (YouTube plays at about -14 and
         # only turns loud tracks down, so a quieter upload just sounds quiet).
         opts = enhance_audio.options_from_args(args, prefix="audio-")
         saved = os.path.join(tmpdir, "audio_enhanced.wav")
-        enhance_audio.enhance(args.audio, saved, opts)
-        save_path = args.audio_save or enhanced_audio_path(args.audio)
+        enhance_audio.enhance(src, saved, opts)
         if save_path.lower().endswith(".wav"):
             shutil.copyfile(saved, save_path)
         else:
@@ -1556,8 +1605,11 @@ def prepare_audio(args, tmpdir: str) -> str:
         audio = saved
         if opts.normalize and args.audio_video_lufs != opts.target_lufs:
             audio = os.path.join(tmpdir, "audio_video.wav")
-            enhance_audio.enhance(args.audio, audio,
+            enhance_audio.enhance(src, audio,
                                   dataclasses.replace(opts, target_lufs=args.audio_video_lufs))
+    elif args.audio_repair:
+        enhance_audio.convert(src, save_path)  # float tmp WAV -> 24-bit WAV / FLAC / MP3 / M4A
+        print("Repaired audio saved:", save_path)
     elif args.audio_save:
         print("Warning: --audio-save ignored with --no-audio-enhance")
     track = os.path.join(tmpdir, "audio_track.m4a")
@@ -1597,7 +1649,7 @@ def parse_args():
     p.add_argument("--zoom-end-percent", type=float, default=105.0, help="On-screen scale of the image on its last frame before the transition, in percent (100 = no zoom, 110 = zoomed in 10%%). Only used with --zoom.")
     p.add_argument("--zoom-supersample", type=int, default=6, help="Supersample factor for the zoom stage: higher = smoother motion (less 1px stepping), but slower and more memory. Try 6-8 for short/aggressive zooms or low resolutions; 1-2 to render faster. The enlarged frame is capped at 7680px wide, but outputs up to 1440p always get at least 4x (an explicit lower value is honoured). Only used with --zoom. (default: 6)")
     p.add_argument("--text", default="", help="Text to display centered in bottom bar")
-    p.add_argument("--multi-text", default="", help="JSON file with several bar appearances, each with its own text: [{\"text\": \"...\", \"start\": \"44s\", \"end\": \"74s\"}, ...]. The bar slides in at start and is gone again at end (times: seconds, \"44s\", \"1m14s\" or \"1:14\"). Replaces --text, --bar-slide-in-delay and --bar-visible-duration")
+    p.add_argument("--multi-text", default="", help="JSON file with several bar appearances, each with its own text: [{\"text\": \"...\", \"start\": \"44s\", \"end\": \"74s\"}, ...]. The bar slides in at start and is gone again at end (times: seconds, \"44s\", \"1m14s\" or \"1:14\"). Optional \"imgs\": a directory whose images are shown during that range instead of --images (missing or empty = --images). Replaces --text, --bar-slide-in-delay and --bar-visible-duration")
     p.add_argument("--text-size", type=int, default=None, help="Font size for bottom bar text (default: 114 at 1080p; Scaled with the output height (value given is for 1080p); shrunk to fit the bar if needed)")
     p.add_argument("--font", default="/Library/Fonts/BebasNeue-Regular.ttf", help="Optional font file path for drawtext")
     p.add_argument("--fade-name", default="mix", help="Transition between slides: 'mix' (default; a calm transition picked per slide: " + ", ".join(CALM_TRANSITIONS) + "), one FFmpeg xfade name (e.g. fade, wipeleft, circleopen) or a comma-separated list to pick from")
@@ -1631,6 +1683,16 @@ def parse_args():
                         "the saved copy (--audio-save) uses --audio-target-lufs")
     a.add_argument("--audio-bitrate", default="256k", help="AAC bitrate of the video's audio track (default: 256k)")
     a.add_argument("--audio-save", default="", help="Where to save the processed audio (e.g. for Spotify; .wav/.flac/.mp3/.m4a). Default: next to --audio as <name>_enhanced.<ext>")
+    r = p.add_argument_group("audio repair", "Whine / hum / noise removal before the clean-up (see usun_pisk.py; "
+                             "needs: pip install numpy scipy soundfile)")
+    r.add_argument("--audio-repair", action=argparse.BooleanOptionalAction, default=False,
+                   help="Remove USB whine (1 kHz + harmonics), mains hum and broadband noise from a speech "
+                        "recording before --audio-enhance (default: off; not meant for music)")
+    try:
+        import usun_pisk  # needs numpy/scipy/soundfile; without them only --audio-repair is listed
+        usun_pisk.add_cli_options(r, prefix="audio-repair-")
+    except ImportError:
+        pass
     return p.parse_args()
 
 
@@ -1652,6 +1714,12 @@ def validate_inputs(args):
         die(f"Images directory not found: {args.images}")
     if not os.path.isfile(args.audio):
         die(f"Audio file not found: {args.audio}")
+    if args.audio_repair:
+        try:
+            import usun_pisk  # noqa: F401
+        except ImportError as e:
+            die(f"--audio-repair needs numpy, scipy and soundfile ({e}); "
+                "run: pip install numpy scipy soundfile")
     if not args.output:
         args.output = default_output_path(args.audio, args.width, args.height)
         print(f"No --output given; writing to {args.output}")
@@ -1688,8 +1756,29 @@ def parse_seconds(v, where: str) -> float:
     die(f"--multi-text: invalid time {v!r} in {where} (use e.g. 44, \"44s\", \"1m14s\" or \"1:14\")")
 
 
-def load_bar_windows(path: str, audio_duration: float) -> tuple:
-    """--multi-text JSON -> sorted ((start, end, text), ...), clipped to the audio."""
+def resolve_imgs_dir(v, json_path: str, where: str) -> Optional[str]:
+    """ "imgs" of a --multi-text entry -> directory, or None when missing/empty.
+    Relative paths are tried against the current directory, then the JSON file's."""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return None
+    if not isinstance(v, str):
+        die(f"--multi-text: {where}: \"imgs\" must be a directory path")
+    d = os.path.expanduser(v.strip())
+    if not os.path.isabs(d) and not os.path.isdir(d):
+        alt = os.path.join(os.path.dirname(os.path.abspath(json_path)), d)
+        if os.path.isdir(alt):
+            d = alt
+    if not os.path.isdir(d):
+        die(f"--multi-text: {where}: \"imgs\" directory not found: {v}")
+    if not gather_images(d):
+        die(f"--multi-text: {where}: no images in \"imgs\" directory {v} "
+            f"(supported: {', '.join(sorted(SUPPORTED_EXTS))})")
+    return d
+
+
+def load_bar_windows(path: str, audio_duration: float):
+    """--multi-text JSON -> (sorted ((start, end, text), ...), ((start, end, imgs_dir), ...)),
+    clipped to the audio. Entries without "imgs" (or with an empty one) use --images."""
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
@@ -1714,14 +1803,16 @@ def load_bar_windows(path: str, audio_duration: float) -> tuple:
         if b > audio_duration:
             print(f"Warning: --multi-text {where} ends after the video; shortened to {audio_duration:.1f}s")
             b = audio_duration
-        windows.append((a, b, str(item.get("text", ""))))
+        windows.append((a, b, str(item.get("text", "")),
+                        resolve_imgs_dir(item.get("imgs"), path, where)))
     windows.sort(key=lambda w: w[0])
-    for (a0, b0, _), (a1, _, _) in zip(windows, windows[1:]):
+    for (a0, b0, _, _), (a1, _, _, _) in zip(windows, windows[1:]):
         if a1 < b0:
             die(f"--multi-text: bar windows overlap ({a0:g}-{b0:g}s and from {a1:g}s)")
     if not windows:
         print("Warning: --multi-text has no entries inside the video; the bar never appears")
-    return tuple(windows)
+    return (tuple((a, b, t) for a, b, t, _ in windows),
+            tuple((a, b, d) for a, b, _, d in windows if d))
 
 
 def default_logo_size(args, k: float) -> int:
@@ -1777,12 +1868,13 @@ def make_settings(args, audio_duration: float) -> Settings:
         bar_delay = args.title_card_duration if args.title_card else 3.0
 
     S, V = args.bar_slide_duration, args.bar_visible_duration
+    image_ranges = ()
     if args.multi_text:
         if args.text:
             print("Warning: --multi-text given; --text is ignored")
         if args.bar_slide_in_delay is not None:
             print("Warning: --multi-text given; --bar-slide-in-delay is ignored")
-        windows = load_bar_windows(args.multi_text, audio_duration)
+        windows, image_ranges = load_bar_windows(args.multi_text, audio_duration)
     elif S > 0:
         windows = ((bar_delay, bar_delay + 2 * S + V, args.text),)
     else:   # static bar for the whole video
@@ -1813,6 +1905,7 @@ def make_settings(args, audio_duration: float) -> Settings:
         bar_tint_alpha=args.bar_tint_alpha, bar_slide_in_delay=bar_delay,
         bar_visible_duration=args.bar_visible_duration, bar_slide_duration=args.bar_slide_duration,
         bar_windows=windows, bar_text_layout=layout, multi_text=bool(args.multi_text),
+        image_ranges=image_ranges,
         glass_inset=max(0, args.glass_inset), glass_radius=max(0, args.glass_radius),
         glass_refraction=max(0, min(127, args.glass_refraction)), glass_blur=max(0.0, args.glass_blur),
         glass_tint_alpha=max(0.0, min(1.0, args.glass_tint_alpha)),
@@ -1829,13 +1922,51 @@ def make_settings(args, audio_duration: float) -> Settings:
     )
 
 
+def choose_slide_images(default_images: List[str], needed: int, s: Settings) -> List[str]:
+    """Source image per slide. A slide whose middle falls inside a --multi-text
+    range with "imgs" takes the next image of that directory; all other slides
+    cycle through --images. Each directory keeps its own position, so the
+    --images sequence continues after a range instead of starting over."""
+    pools = {d: gather_images(d) for _, _, d in s.image_ranges}
+    pos = {}
+    used = set()
+    chosen = []
+    for j in range(needed):
+        mid = slide_start_frame(j, s) / FPS + s.seconds_per_image / 2.0
+        k = next((k for k, (a, b, _) in enumerate(s.image_ranges) if a <= mid < b), None)
+        if k is None:
+            key, pool = None, default_images
+        else:
+            key = s.image_ranges[k][2]
+            pool = pools[key]
+            used.add(k)
+        i = pos.get(key, 0)
+        chosen.append(pool[i % len(pool)])
+        pos[key] = i + 1
+    for k, (a, b, d) in enumerate(s.image_ranges):
+        if k not in used:
+            print(f"Warning: --multi-text range {a:g}-{b:g}s is shorter than a slide; "
+                  f"no slide falls into it, so images from {d} are not used")
+    return chosen
+
+
 def main():
     args = parse_args()
     validate_inputs(args)
 
     images = gather_images(args.images)
     if not images:
-        die(f"No images found (supported: {', '.join(sorted(SUPPORTED_EXTS))})")
+        # e.g. --images imgs with one subfolder per --multi-text range: the slides
+        # outside the ranges then cycle through the images of all subfolders.
+        subdirs = sorted((e.path for e in os.scandir(args.images) if e.is_dir() and not e.name.startswith(".")),
+                         key=lambda p: os.path.basename(p).lower())
+        images = [img for d in subdirs for img in gather_images(d)]
+        if images:
+            print(f"No images directly in {args.images}; using the {len(images)} images "
+                  f"from its {len(subdirs)} subfolders for slides outside --multi-text ranges")
+    if not images:
+        die(f"No images found in {args.images} or its subfolders "
+            f"(supported: {', '.join(sorted(SUPPORTED_EXTS))})")
 
     try:
         audio_duration = ffprobe_duration(args.audio)
@@ -1844,7 +1975,7 @@ def main():
 
     s = make_settings(args, audio_duration)
     needed = slides_needed_for_audio(audio_duration, s.seconds_per_image, s.fade_dur)
-    chosen = [images[i % len(images)] for i in range(needed)]
+    chosen = choose_slide_images(images, needed, s)
 
     tmpdir = tempfile.mkdtemp(prefix="wave_slides_")
     try:
