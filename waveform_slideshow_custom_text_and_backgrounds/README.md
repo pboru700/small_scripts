@@ -17,6 +17,7 @@
   - `solid` style: flat semi-transparent color
 - Optional logo (`--logo`) at the left end of the bar (vertically centred on it, sized to fit inside), reacting to the voice: soft glow (default), pulse or ring; transparent margins trimmed automatically
 - Optional title card (PNG): shown at the start, then glides down and shrinks into the bar, crossfading into the bar text
+- Optional animated intro: give `--title-card` the GIMP file (`.xcf`) of the cover and its layers fly in one by one, then leave with a layered transition that uncovers the first slide
 - Light color grade: a bit more contrast and saturation plus a soft vignette (on by default, baked into each slide, so it costs no render time)
 - HEIC/HEIF support (decoded with macOS `sips`)
 - Images loop when the audio is longer than one pass through the folder
@@ -29,6 +30,7 @@
 - Python 3.9+ (standard library only)
 - FFmpeg and FFprobe in `PATH`
 - macOS `sips` (built in), only for `.heic` images
+- Only for `--title-card cover.xcf`: ImageMagick (`brew install imagemagick`)
 - Only for `--audio-repair` / `usun_pisk.py`: `pip install numpy scipy soundfile`
 
 ```bash
@@ -125,13 +127,24 @@ The look is applied to the slides only, so the bar, text, logo and title card ke
 | `--logo-size` | bar height − 20 | Longest side of the logo in px. The default (100 px for a 120 px bar; the 20 px margin scales with the height) keeps the logo and its effect inside the bar. Without a bar: 105 px at 1080p in the bottom-left corner. |
 
 ### Title card
+An image is shown as a still card; a GIMP `.xcf` file becomes an animated intro (see below).
+
 | Flag | Default | Description |
 |---|---|---|
 | `--title-card` | none | Image (PNG recommended) shown centered at the start, scaled to fit the frame. A PNG with a transparent background (e.g. just the stylized title) works best, because the slide stays visible behind it. |
-| `--title-card-duration` | `6` | Seconds the card stays fully visible. |
-| `--title-card-transition` | `--bar-slide-duration` | Seconds the card takes to shrink and glide into the bar. In the last 30% of the glide it fades out while the bar text fades in. After that the card is gone for good. |
+| `--title-card-duration` | `6` | Seconds until the card starts to leave. For `.xcf` this includes the entrance (about 4 s; sped up if it does not fit, minimum 1.5). |
+| `--title-card-transition` | `--bar-slide-duration` | Seconds the card takes to shrink and glide into the bar. In the last 30% of the glide it fades out while the bar text fades in. After that the card is gone for good. For `.xcf`: length of the exit, default `1.4`. |
+| `--title-card-exit` | `split` | `.xcf` only. `split`: title, logo and boxes fly out, then the background panels part like a curtain. `zoom`: the camera flies through the cover (near layers move faster) while it dissolves. |
 
 Without a bar (`--bar-height 0`) the card glides to the bottom edge and fades out.
+
+**Animated intro.** `--title-card cover.xcf` renders the layers to a lossless clip with alpha that is laid over the slides. Layer roles come from the names and order in GIMP: the lowest layer is the photo, then `Tło` (color panels), `pasek` (strip), `logo...`; text layers are the title (animated per letter), all other layers are game boxes. Hidden layers are skipped, layer groups are not supported. The bar slides up during the second half of the exit. The result is deterministic. It needs ImageMagick; numpy and OpenCV are installed on first use into `~/.cache/waveform_intro`.
+
+To render only the intro (`cover_animacja.mp4`), or single preview frames:
+```bash
+python3 waveform_argparse.py intro cover.xcf
+python3 waveform_argparse.py intro cover.xcf --frame 2.5 4
+```
 
 ### End screen
 | Option | Default | Description |

@@ -38,18 +38,21 @@ Pipeline:
 """
 import argparse
 import json
+import multiprocessing
 import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import dataclasses
 from dataclasses import dataclass
 from functools import lru_cache
-from math import ceil, exp, hypot, pi
+from math import ceil, cos, exp, hypot, pi, radians, sin
 from typing import List, Optional, Sequence
 
 import enhance_audio
@@ -96,6 +99,12 @@ TEXT_MIN_GAP = 6                      # min gap between the text (with outline) 
 # fraction of the bar height it shrinks to when it lands in the bar.
 TITLE_CARD_FILL = 1.0
 TITLE_CARD_LANDED_HEIGHT = 0.8
+
+# Animated title card (--title-card cover.xcf): rendered from the GIMP layers into
+# a clip with alpha, including the way it leaves the screen (see intro_main).
+INTRO_EXITS = ("split", "zoom")
+INTRO_EXIT_DURATION = 1.4    # default --title-card-transition for .xcf cards (s)
+INTRO_MIN_DURATION = 1.5     # shortest --title-card-duration the entrance fits in (s)
 
 # Liquid glass bar (--bar-style glass): saturation boost of the refracted
 # content, light direction of the specular rim (x, y; screen y points down)
@@ -191,6 +200,7 @@ class Settings:
     title_card: str
     title_card_duration: float
     title_card_transition: float
+    title_card_exit: str        # "glide" (image into the bar) or one of INTRO_EXITS (.xcf)
     # end screen (None = off): the last seconds of the video are dimmed, for YouTube end cards
     end_start: Optional[float]
     end_dim: float
@@ -237,6 +247,11 @@ class Settings:
     def px(self, v: float) -> int:
         """A 1080p-tuned pixel size scaled to this output (integer, >= 1)."""
         return max(1, round(v * self.px_scale))
+
+    @property
+    def animated_card(self) -> bool:
+        """The title card is a clip rendered from .xcf layers, not a still image."""
+        return bool(self.title_card) and self.title_card_exit in INTRO_EXITS
 
     @property
     def title_card_end(self) -> float:
@@ -468,11 +483,36 @@ def probe_image_size(path: str):
     return w, h
 
 
+def is_xcf(path: str) -> bool:
+    return path.lower().endswith(".xcf")
+
+
+def prepare_animated_card(tmpdir: str, s: Settings) -> str:
+    """Render the .xcf cover to a lossless clip with alpha: the layers fly in, the
+    finished cover holds until title_card_duration, then leaves (title_card_exit)
+    within title_card_transition, uncovering the slides. Runs `intro` as a separate
+    process because it uses its own environment (numpy, opencv)."""
+    out = os.path.join(tmpdir, "title_card.nut")
+    print(f"Title card: animating the layers of {s.title_card} (exit: {s.title_card_exit})...")
+    res = subprocess.run([
+        intro_python(), os.path.abspath(__file__), "intro", s.title_card, "-o", out,
+        "--width", str(s.width), "--height", str(s.height),
+        "--exit", s.title_card_exit, "--exit-at", f"{s.title_card_duration:.4f}",
+        "--exit-duration", f"{s.title_card_transition:.4f}",
+    ], capture_output=True, text=True)
+    if res.returncode != 0 or not os.path.isfile(out):
+        die(f"Title card animation failed: {(res.stderr.strip() or res.stdout.strip())[-1500:]}")
+    print("Title card: animation ready")
+    return out
+
+
 def prepare_title_card(tmpdir: str, s: Settings) -> Optional[str]:
     """Scale the title card once to its on-screen start size ("contain" in the
     frame, transparency kept) so the per-frame animation starts from a small image."""
     if not s.title_card:
         return None
+    if s.animated_card:
+        return prepare_animated_card(tmpdir, s)
     src = s.title_card
     if src.lower().endswith(".heic"):
         check_dep("sips")
@@ -573,8 +613,9 @@ def title_handoff(s: Settings):
 
 
 def bar_text_alpha(s: Settings) -> str:
-    """Bar text opacity: hidden until the title card lands, then fades in."""
-    if not s.title_card:
+    """Bar text opacity: hidden until the title card lands, then fades in.
+    An animated card does not land in the bar, so the text just rides in with it."""
+    if not s.title_card or s.animated_card:
         return ""
     st, d = title_handoff(s)
     return f"clip((t-{st:.4f})/{d:.4f}\\,0\\,1)"
@@ -864,6 +905,17 @@ def title_card_filter(src_label: str, card_index: int, card_size, s: Settings, o
 
     `t` is global video time in both scale and overlay (the card input starts
     at 0 and segments are shifted to global time before this filter)."""
+    if s.animated_card:
+        # The clip carries its own motion and alpha. Its frames are renumbered on
+        # the exact 1/FPS grid (the decoder always starts at 0); RGB -> BT.709
+        # explicitly, otherwise overlay's implicit conversion would use BT.601.
+        return (
+            f"[{card_index}:v]settb=1/{FPS},setpts=N,"
+            f"scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,"
+            f"format=yuva420p[tcard];"
+            f"[{src_label}][tcard]overlay=x=(W-w)/2:y=(H-h)/2:eof_action=pass:format=yuv420,"
+            f"format=yuv420p[{out_label}]"
+        )
     cw, ch = card_size
     hold, trans = s.title_card_duration, max(0.04, s.title_card_transition)
     bar_h = s.bar_height if s.bar_height > 0 else s.height // 9
@@ -1512,7 +1564,9 @@ def segment_command(seg: Segment, slides: List[str], out_path: str, s: Settings,
         f"[{'titled' if use_card else 'outv'}]setpts=PTS-STARTPTS,{BT709_PARAMS}[seg]",
     ])
     cmd = ["ffmpeg", "-y"] + still_inputs(seg_slides + logo_inputs)
-    if use_card:
+    if use_card and s.animated_card:
+        cmd += ["-i", title_card]
+    elif use_card:
         cmd += ["-loop", "1", "-framerate", str(FPS), "-t", f"{s.title_card_end + 1 / FPS:.4f}",
                 "-i", title_card]
     if glass:
@@ -1664,6 +1718,520 @@ def prepare_audio(args, tmpdir: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# Animated intro from a GIMP cover (.xcf)
+# --------------------------------------------------------------------------- #
+#
+# `waveform_argparse.py intro cover.xcf` renders the cover's layers flying in.
+# --title-card cover.xcf runs the same command in a separate process, because it
+# needs numpy + opencv: they live in their own environment (INTRO_VENV, created
+# on first use) so the slideshow itself keeps working with the standard library.
+#
+# No randomness: the same .xcf and tool versions give an identical file.
+#
+# Layer roles, from names and order in GIMP (hidden layers are skipped):
+#   lowest layer    photo in the background
+#   "Tło"           translucent colour panels
+#   "pasek"         strip under the title
+#   "logo..."       channel logo
+#   text layers     title, animated per letter (without any text layer: the top one)
+#   all others      game boxes, bottom to top
+
+INTRO_VENV = os.path.join(os.path.expanduser("~"), ".cache", "waveform_intro")
+INTRO_REQUIREMENTS = ("numpy==2.5.5", "opencv-python-headless==5.1.0.95")
+INTRO_SUBFRAMES = 8          # motion blur: samples per frame ...
+INTRO_SHUTTER = 0.5          # ... spread over this fraction of the frame
+# Entrance timing (s)
+INTRO_PANELS_AT = 0.15
+INTRO_BOXES_AT = 0.75        # first box; the last one starts INTRO_BOXES_SPREAD later
+INTRO_BOXES_SPREAD = 1.05
+INTRO_BOX_TIME = 0.60
+INTRO_LOGO_TIME = 0.65
+INTRO_LETTERS_SPREAD = 0.65
+INTRO_LETTER_TIME = 0.45
+INTRO_HOLD = 2.0             # finished cover at the end of a standalone intro
+INTRO_MIN_HOLD = 0.5         # ... at least this long before an exit (else the entrance speeds up)
+# "zoom" exit: extra scale per role at the end; near layers grow faster
+INTRO_DEPTH = {"photo": .12, "panels": .30, "strip": .30, "box": .65, "logo": .95, "title": 1.25}
+
+np = cv2 = None              # imported by intro_main only
+
+
+def intro_python() -> str:
+    """Python of the intro environment (created / updated when needed)."""
+    py = os.path.join(INTRO_VENV, "bin", "python")
+    stamp = os.path.join(INTRO_VENV, "requirements.txt")
+    wanted = "\n".join(INTRO_REQUIREMENTS)
+    if os.path.isfile(stamp):
+        with open(stamp) as f:
+            if f.read() == wanted and os.path.exists(py):
+                return py
+    print(f"First use of the animated intro: installing numpy and opencv into {INTRO_VENV}")
+    for cmd in ([sys.executable, "-m", "venv", "--clear", INTRO_VENV],
+                [py, "-m", "pip", "-q", "--disable-pip-version-check", "install", *INTRO_REQUIREMENTS]):
+        rc, err = run_quiet(cmd)
+        if rc != 0:
+            die(f"Could not set up the intro environment: {err}")
+    with open(stamp, "w") as f:
+        f.write(wanted)
+    return py
+
+
+# ---- reading the XCF
+
+def read_xcf(path: str):
+    """(width, height, layers bottom to top) from the file structure."""
+    with open(path, "rb") as f:
+        d = f.read()
+    if d[:9] != b"gimp xcf ":
+        die(f"Not an XCF file: {path}")
+    if d[9:10] != b"v" or int(d[10:13]) < 11:
+        die(f"Old XCF format: save {path} with GIMP 2.10 or newer")
+
+    def u32(p):
+        return struct.unpack_from(">I", d, p)[0]
+
+    def properties(p):
+        props = {}
+        while True:
+            kind, size = u32(p), u32(p + 4)
+            p += 8
+            if kind == 0:
+                return props, p
+            props[kind] = d[p:p + size]
+            p += size
+
+    _, p = properties(30)
+    addresses = []
+    while True:
+        a = struct.unpack_from(">Q", d, p)[0]
+        if not a:
+            break
+        addresses.append(a)
+        p += 8
+    bounds = sorted(addresses) + [len(d)]
+    layers = []
+    for a in addresses:
+        size = u32(a + 12)
+        props, _ = properties(a + 16 + size)
+        x, y = struct.unpack(">ii", props[15]) if 15 in props else (0, 0)       # PROP_OFFSETS
+        layers.append({
+            "name": d[a + 16:a + 16 + size - 1].decode("utf-8"), "x": x, "y": y,
+            "visible": u32_of(props[8]) != 0 if 8 in props else True,           # PROP_VISIBLE
+            "text": b"gimp-text-layer\0" in props.get(21, b""),                 # PROP_PARASITES
+            "shadow": xcf_shadow(d[a:bounds[bounds.index(a) + 1]]),
+        })
+    return u32(14), u32(18), layers[::-1]
+
+
+def u32_of(b: bytes) -> int:
+    return struct.unpack(">I", b)[0]
+
+
+def xcf_shadow(block: bytes) -> Optional[dict]:
+    """Parameters of the layer's gegl:dropshadow effect, if any."""
+    i = block.find(b"gegl:dropshadow\0")
+    if i < 0:
+        return None
+    c = {"x": 20.0, "y": 20.0, "radius": 10.0, "opacity": 0.5}
+    for k in c:
+        key = struct.pack(">I", len(k) + 1) + k.encode() + b"\0"
+        j = block.find(key, i, i + 1000)
+        if j >= 0:
+            c[k] = struct.unpack_from(">f", block, j + len(key) + 4)[0]
+    return c
+
+
+def read_layer_pixels(path: str, count: int) -> list:
+    with tempfile.TemporaryDirectory() as tmp:
+        rc, err = run_quiet(["magick", path, "-depth", "8", f"PNG32:{tmp}/%03d.png"])
+        files = sorted(os.listdir(tmp))
+        if rc != 0 or len(files) != count:
+            die(f"ImageMagick read {len(files)} of {count} layers of {path} "
+                f"(layer groups are not supported). {err}")
+        return [cv2.imread(os.path.join(tmp, f), cv2.IMREAD_UNCHANGED) for f in files]
+
+
+# ---- pixels: float, linear light (as GIMP blends), premultiplied alpha
+
+def to_linear(v):
+    return np.where(v <= .04045, v / 12.92, ((v + .055) / 1.055) ** 2.4)
+
+
+def to_srgb(v):
+    return np.where(v <= .0031308, v * 12.92, 1.055 * np.maximum(v, 1e-9) ** (1 / 2.4) - .055)
+
+
+def premultiplied(bgra):
+    m = bgra.astype(np.float32) / 255
+    return np.dstack([to_linear(m[..., :3]) * m[..., 3:], m[..., 3:]]).astype(np.float32)
+
+
+def split_shadow(m, x, y, c):
+    """(shadow | None, layer, x, y), both padded so the shadow fits."""
+    if c is None:
+        return None, m, x, y
+    r = int(max(abs(c["x"]), abs(c["y"])) + 4 * c["radius"]) + 2
+    m = cv2.copyMakeBorder(m, r, r, r, r, cv2.BORDER_CONSTANT, value=(0, 0, 0, 0))
+    a = cv2.warpAffine(m[..., 3], np.float32([[1, 0, c["x"]], [0, 1, c["y"]]]), m.shape[1::-1])
+    s = np.zeros_like(m)
+    s[..., 3] = cv2.GaussianBlur(a, (0, 0), max(c["radius"], .01)) * c["opacity"]
+    return s, m, x - r, y - r
+
+
+def split_panels(bgra) -> list:
+    """The "Tło" layer split into two panels by its two dominant colours."""
+    m = premultiplied(bgra)
+    colors, counts = np.unique(bgra[bgra[..., 3] > 0][:, :3], axis=0, return_counts=True)
+    colors = colors[np.argsort(-counts, kind="stable")].astype(np.float32)
+    if len(colors) < 2:
+        return [m]
+    axis = colors[1] - colors[0]
+    f = ((bgra[..., :3] - colors[0]) @ axis / (axis @ axis)).clip(0, 1)[..., None].astype(np.float32)
+    return [m * (1 - f), m * f]
+
+
+# ---- motion curves
+
+def progress(t, start, length):
+    return min(1.0, max(0.0, (t - start) / length))
+
+
+def ease_out(p):
+    return 1 - (1 - p) ** 4
+
+
+def ease_in(p):
+    return p ** 3
+
+
+def ease_both(p):
+    return p * p * p * (p * (6 * p - 15) + 10)
+
+
+def spring(p, c):
+    """Ease out, slightly overshooting the target."""
+    return 1 + (c + 1) * (p - 1) ** 3 + c * (p - 1) ** 2
+
+
+@dataclass
+class Sprite:
+    """enter(t) and leave(q = 0..1, "split" exit) return (dx, dy, scale, degrees, alpha)."""
+    img: object
+    x: float
+    y: float
+    pivot: tuple
+    enter: object
+    leave: object
+    role: str
+
+
+def intro_roles(layers: list) -> List[str]:
+    names = [unicodedata.normalize("NFC", l["name"]).casefold().strip() for l in layers]
+    logo = next((i for i, n in enumerate(names) if i and n.startswith("logo")), None)
+    if logo is None:
+        die('The .xcf cover has no visible layer whose name starts with "logo"')
+    roles = ["photo" if i == 0 else "panels" if n == "tło" else "strip" if n == "pasek"
+             else "logo" if i == logo else "title" if l["text"] else "box"
+             for i, (n, l) in enumerate(zip(names, layers))]
+    if "title" not in roles and logo < len(layers) - 1:
+        roles[-1] = "title"
+    return roles
+
+
+def way_out(x0, y0, x1, y1, W, H):
+    """Shortest move that takes a box out of the frame (with some margin)."""
+    m = 120
+    ways = [(y1, (0, -y1 - m)), (H - y0, (0, H - y0 + m)),
+            (W - x0, (W - x0 + m, 0)), (x1, (-x1 - m, 0))]
+    return min(ways, key=lambda w: w[0])[1]
+
+
+def build_intro_scene(path: str):
+    """(width, height, sprites bottom to top, end of the entrance in s)."""
+    W, H, layers = read_xcf(path)
+    for layer, px in zip(layers, read_layer_pixels(path, len(layers))):
+        layer["px"] = px
+    layers = [l for l in layers if l["visible"] and l["px"][..., 3].any()]
+    roles = intro_roles(layers)
+    for l, role in zip(layers, roles):
+        print(f"  {role:7} {l['name']}")
+
+    n_boxes = roles.count("box")
+    t_logo = INTRO_BOXES_AT + (INTRO_BOXES_SPREAD + INTRO_BOX_TIME - .05 if n_boxes else 0)
+    t_title = t_logo + INTRO_LOGO_TIME - .05
+    # title letters = pieces separated by empty pixel columns
+    for l, role in zip(layers, roles):
+        if role == "title":
+            edges = np.flatnonzero(np.diff(np.r_[0, (l["px"][..., 3].max(0) > 5).astype(int), 0]))
+            l["letters"] = list(zip(edges[::2], edges[1::2]))
+    last_letter = max(1, sum(len(l.get("letters", ())) for l in layers) - 1)
+
+    scene, box, letter = [], 0, 0
+
+    def add(layer, img, x, y, pivot, enter, leave, role):
+        shadow, img, x, y = split_shadow(img, x, y, layer["shadow"])
+        if shadow is not None:
+            scene.append(Sprite(shadow, x, y, pivot, enter, leave, role))
+        scene.append(Sprite(img, x, y, pivot, enter, leave, role))
+
+    for l, role in zip(layers, roles):
+        x, y, px = l["x"], l["y"], l["px"]
+        if role == "photo":
+            add(l, premultiplied(px), x, y, (W / 2, H / 2),
+                lambda t: (0, 0, 1 + .10 * (1 - ease_out(progress(t, 0, t_title))), 0, 1),
+                lambda q: (0, 0, 1 + .06 * ease_both(q), 0, 1 - ease_both(progress(q, .35, .5))), role)
+        elif role == "panels":
+            for k, m in enumerate(split_panels(px)):
+                a = m[..., 3].sum(0)
+                center = x + float((a * np.arange(len(a))).sum() / max(a.sum(), 1e-9))
+                side = (1 if center > W / 2 else -1) * W * 1.02
+                add(l, m, x, y, (0, 0),
+                    lambda t, d=side, s=INTRO_PANELS_AT + .1 * k:
+                        (d * (1 - ease_out(progress(t, s, .7))), 0, 1, 0, 1),
+                    lambda q, d=side: (d * ease_both(progress(q, .40, .6)), 0, 1, 0, 1), role)
+        elif role == "strip":
+            dy = H - (y + int(np.flatnonzero(px[..., 3].max(1))[0])) + 10
+            add(l, premultiplied(px), x, y, (0, 0),
+                lambda t, dy=dy: (0, dy * (1 - ease_out(progress(t, INTRO_PANELS_AT + .2, .55))), 1, 0, 1),
+                lambda q, dy=dy: (0, dy * ease_both(progress(q, .40, .45)), 1, 0, 1), role)
+        elif role == "box":
+            ys, xs = np.nonzero(px[..., 3] > 8)
+            x0, x1, y0, y1 = (float(v) for v in (x + xs.min(), x + xs.max(), y + ys.min(), y + ys.max()))
+            dx, dy = way_out(x0, y0, x1, y1, W, H)
+            order = box / max(1, n_boxes - 1)
+            turn = -9 if box % 2 else 9
+            box += 1
+
+            def away(e, alpha, dx=dx, dy=dy, r=turn):    # e: 0 = in place, 1 = outside
+                return dx * e, dy * e, 1 - .12 * e, r * e, alpha
+
+            def enter(t, s=INTRO_BOXES_AT + INTRO_BOXES_SPREAD * order, away=away):
+                p = progress(t, s, INTRO_BOX_TIME)
+                return away(1 - spring(p, 1.1), float(p > 0))
+
+            def leave(q, s=.08 + .27 * (1 - order), away=away):     # top box first
+                return away(ease_in(progress(q, s, .45)), 1.0)
+            add(l, premultiplied(px), x, y, ((x0 + x1) / 2, (y0 + y1) / 2), enter, leave, role)
+        elif role == "logo":
+            ys, xs = np.nonzero(px[..., 3] > 200)        # without its soft shadow
+            if not len(xs):
+                ys, xs = np.nonzero(px[..., 3])
+
+            def enter(t):
+                p = progress(t, t_logo, INTRO_LOGO_TIME)
+                e = spring(p, 2.0)
+                return 0, 0, max(.001, e), -50 * (1 - e), min(1.0, p * 6)
+
+            def leave(q):
+                p = 1 - progress(q, .12, .40)
+                e = spring(p, 2.0)                       # grows a little, then shrinks away
+                return 0, 0, max(.001, e), 50 * (1 - e), min(1.0, p * 6)
+            add(l, premultiplied(px), x, y,
+                (x + (xs.min() + xs.max()) / 2, y + (ys.min() + ys.max()) / 2), enter, leave, role)
+        else:
+            m = premultiplied(px)
+            dy = H - (y + int(np.flatnonzero(px[..., 3].max(1))[0])) + 60
+            shadows, glyphs = [], []                     # all shadows below all letters
+            for a, b in l["letters"]:
+                order = letter / last_letter
+                letter += 1
+
+                def enter(t, s=t_title + INTRO_LETTERS_SPREAD * order, dy=dy):
+                    p = progress(t, s, INTRO_LETTER_TIME)
+                    return 0, dy * (1 - spring(p, 1.7)), 1, 0, float(p > 0)
+
+                def leave(q, s=.25 * order, dy=dy):
+                    return 0, dy * ease_in(progress(q, s, .35)), 1, 0, 1.0
+                shadow, img, sx, sy = split_shadow(m[:, a:b], x + int(a), y, l["shadow"])
+                if shadow is not None:
+                    shadows.append(Sprite(shadow, sx, sy, (0, 0), enter, leave, role))
+                glyphs.append(Sprite(img, sx, sy, (0, 0), enter, leave, role))
+            scene += shadows + glyphs
+    settled = t_title + (INTRO_LETTERS_SPREAD + INTRO_LETTER_TIME if letter else 0)
+    return W, H, scene, settled
+
+
+# ---- rendering
+
+class IntroRenderer:
+    def __init__(self, path, width, height, exit_name=None, exit_at=None, exit_time=INTRO_EXIT_DURATION):
+        w, h, self.scene, self.settled = build_intro_scene(path)
+        self.k = min(height / h, width / w)              # "contain"
+        self.W, self.H = round(w * self.k / 2) * 2, round(h * self.k / 2) * 2
+        self.center = (w / 2, h / 2)
+        self.exit_name, self.exit_time, self.speed = exit_name, exit_time, 1.0
+        self.exit_at = float("inf")
+        end = self.settled + INTRO_HOLD
+        if exit_name:
+            self.exit_at = end if exit_at is None else exit_at
+            limit = max(.5, self.exit_at - INTRO_MIN_HOLD)
+            if self.settled > limit:
+                self.speed, self.settled = self.settled / limit, limit
+                print(f"  entrance sped up {self.speed:.2f}x to finish before {self.exit_at:g}s")
+            end = self.exit_at + exit_time
+        self.frames = ceil(end * FPS - 1e-9)
+        self.warped = {}        # sprite index -> (state, last warped image)
+        self.below = None       # (states, composite) of the lowest, currently still sprites
+
+    def state(self, sp: Sprite, t: float):
+        if t < self.exit_at:
+            return sp.enter(t * self.speed)
+        q = min(1.0, (t - self.exit_at) / self.exit_time)
+        if self.exit_name == "split":
+            return sp.leave(q)
+        z = 1 + INTRO_DEPTH[sp.role] * q ** 2.2
+        return ((sp.pivot[0] - self.center[0]) * (z - 1), (sp.pivot[1] - self.center[1]) * (z - 1), z, 0, 1.0)
+
+    def warp(self, i: int, state):
+        """(image, x, y) of sprite i on the output grid, None when out of frame."""
+        if i in self.warped and self.warped[i][0] == state:
+            return self.warped[i][1]
+        sp = self.scene[i]
+        dx, dy, scale, deg, alpha = state
+        h, w = sp.img.shape[:2]
+        a, b = self.k * scale * cos(radians(deg)), self.k * scale * sin(radians(deg))
+        ox, oy = sp.x + .5 - sp.pivot[0], sp.y + .5 - sp.pivot[1]    # pixel centres
+        M = np.array([[a, -b, a * ox - b * oy + self.k * (sp.pivot[0] + dx) - .5],
+                      [b, a, b * ox + a * oy + self.k * (sp.pivot[1] + dy) - .5]])
+        corners = M @ np.array([[0, w, 0, w], [0, 0, h, h], [1, 1, 1, 1]])
+        x0, y0 = (int(v) for v in np.maximum(np.floor(corners.min(1)) - 2, 0))
+        x1, y1 = (int(v) for v in np.minimum(np.ceil(corners.max(1)) + 2, [self.W, self.H]))
+        out = None
+        if alpha > 0 and x1 > x0 and y1 > y0:
+            M[:, 2] -= [x0, y0]
+            img = cv2.warpAffine(sp.img, M, (x1 - x0, y1 - y0), flags=cv2.INTER_CUBIC)
+            out = img.clip(0, 1) * np.float32(alpha), x0, y0
+        self.warped[i] = (state, out)
+        return out
+
+    def draw(self, canvas, i: int, state):
+        w = self.warp(i, state)
+        if w is not None:
+            img, x, y = w
+            dst = canvas[y:y + img.shape[0], x:x + img.shape[1]]
+            dst *= 1 - img[..., 3:]
+            dst += img
+
+    def sample(self, t: float, t0: float, t1: float):
+        """Linear premultiplied BGRA at t, one motion blur sample of the frame [t0, t1].
+        The photo moves so slowly that it is placed once per frame; everything below
+        the first sprite moving in this frame is composited once."""
+        def state(sp, t):
+            return self.state(sp, t0 if sp.role == "photo" else t)
+        states = [state(sp, t) for sp in self.scene]
+        still = next((i for i, sp in enumerate(self.scene)
+                      if state(sp, t0) != states[i] or state(sp, t1) != states[i]), len(states))
+        if self.below is None or self.below[0] != states[:still]:
+            c = np.zeros((self.H, self.W, 4), np.float32)
+            for i in range(still):
+                self.draw(c, i, states[i])
+            self.below = (states[:still], c)
+        c = self.below[1].copy()
+        for i in range(still, len(states)):
+            self.draw(c, i, states[i])
+        return c
+
+    def is_still(self, i: int) -> bool:
+        """Frame i shows the finished, motionless cover."""
+        return self.settled < i / FPS and (i + INTRO_SHUTTER) / FPS < self.exit_at
+
+    def frame(self, i: int):
+        """Frame i as 8-bit BGRA with straight alpha."""
+        n = 1 if self.is_still(i) else INTRO_SUBFRAMES
+        times = [(i + j / n * INTRO_SHUTTER) / FPS for j in range(n)]
+        c = self.sample(times[0], times[0], times[-1])
+        for t in times[1:]:
+            c += self.sample(t, times[0], times[-1])
+        c /= n
+        a = c[..., 3:].clip(0, 1)
+        color = to_srgb((c[..., :3] / np.maximum(a, 1e-4)).clip(0, 1))
+        if self.exit_name == "zoom" and times[0] >= self.exit_at:
+            a = a * (1 - ease_both(progress((times[0] - self.exit_at) / self.exit_time, .25, .75)))
+        return (np.dstack([color, a]) * 255 + .5).astype(np.uint8)
+
+
+_intro: Optional[IntroRenderer] = None      # inherited by the forked frame workers
+
+
+def _intro_frame(i: int) -> bytes:
+    return _intro.frame(i).tobytes()
+
+
+def write_intro(r: IntroRenderer, out: str):
+    base, ext = os.path.splitext(out)
+    part = f"{base}.part{ext}"               # an interrupted run never damages an old result
+    if r.exit_name:                          # lossless intermediate with alpha
+        codec = ["-c:v", "ffv1", "-level", "3", "-slices", "16", "-g", "1", "-pix_fmt", "bgra"]
+    else:
+        codec = ["-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,"
+                 f"format=yuv420p,{BT709_PARAMS}",
+                 "-c:v", "libx264", "-preset", "slow", "-crf", "14", "-threads", "4",
+                 *BT709_ENCODE_ARGS, "-movflags", "+faststart"]
+    enc = subprocess.Popen(
+        ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", f"{r.W}x{r.H}",
+         "-r", str(FPS), "-i", "-", *codec, "-map_metadata", "-1", "-fflags", "+bitexact",
+         "-flags:v", "+bitexact", part], stdin=subprocess.PIPE)
+    # the motionless cover is rendered once and repeated
+    still = [i for i in range(r.frames) if r.is_still(i)]
+    first = still[0] if still else -1
+    todo = [i for i in range(r.frames) if i == first or not r.is_still(i)]
+    with multiprocessing.get_context("fork").Pool(min(6, os.cpu_count() or 1)) as pool:
+        for n, (i, data) in enumerate(zip(todo, pool.imap(_intro_frame, todo)), 1):
+            for _ in range(len(still) if i == first else 1):
+                enc.stdin.write(data)
+            if sys.stdout.isatty():
+                print(f"\r  frame {n}/{len(todo)}", end="", flush=True)
+    enc.stdin.close()
+    if enc.wait() != 0:
+        die("\nffmpeg failed while encoding the intro")
+    os.replace(part, out)
+    print(f"\nDone: {out} ({r.frames / FPS:.2f}s, {r.W}x{r.H})")
+
+
+def intro_main(argv: List[str]):
+    """`waveform_argparse.py intro cover.xcf`: render only the animated cover."""
+    p = argparse.ArgumentParser(prog="waveform_argparse.py intro",
+                                description="Render an animated intro from the layers of a GIMP cover (.xcf)")
+    p.add_argument("xcf")
+    p.add_argument("-o", "--output", help="Output file (default: <cover>_animacja.mp4, with --exit <cover>_intro.nut)")
+    p.add_argument("--width", type=int, default=2560)
+    p.add_argument("--height", type=int, default=1440)
+    p.add_argument("--exit", choices=INTRO_EXITS, help="Also animate the cover leaving and write a clip with alpha (.nut/.mkv)")
+    p.add_argument("--exit-at", type=float, help="Second at which the cover starts to leave")
+    p.add_argument("--exit-duration", type=float, default=INTRO_EXIT_DURATION)
+    p.add_argument("--frame", type=float, nargs="+", metavar="SEC", help="Write PNG previews of these seconds instead of a video")
+    a = p.parse_args(argv)
+    if not os.path.isfile(a.xcf):
+        die(f"File not found: {a.xcf}")
+    if a.exit_duration <= 0:
+        die("--exit-duration must be > 0")
+    out = a.output or os.path.splitext(a.xcf)[0] + ("_intro.nut" if a.exit else "_animacja.mp4")
+    if a.exit and not out.lower().endswith((".nut", ".mkv")):
+        die("--exit needs an .nut or .mkv output (alpha channel)")
+    check_dep("ffmpeg")
+    check_dep("magick")
+
+    if os.path.realpath(sys.prefix) != os.path.realpath(INTRO_VENV):
+        py = intro_python()
+        sys.stdout.flush()
+        os.execv(py, [py, os.path.abspath(__file__), "intro", *argv])
+    global np, cv2, _intro
+    import cv2
+    import numpy as np
+    cv2.setNumThreads(1)                     # one process per frame; also required for fork
+
+    _intro = IntroRenderer(a.xcf, a.width, a.height, a.exit, a.exit_at, a.exit_duration)
+    if not a.frame:
+        write_intro(_intro, out)
+        return
+    for sec in a.frame:
+        path = f"{os.path.splitext(out)[0]}_{sec:.2f}s.png"
+        with open(path, "wb") as f:
+            f.write(cv2.imencode(".png", _intro.frame(round(sec * FPS)))[1].tobytes())
+        print("Saved", path)
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 
@@ -1706,9 +2274,10 @@ def parse_args():
     p.add_argument("--logo", default="", help="Logo image, shown at the left end of the bar (vertically centred on it). Transparent margins are trimmed automatically. Empty (default) or a missing file = no logo")
     p.add_argument("--logo-effect", default="glow", choices=list(LOGO_EFFECTS), help="Logo reaction to the voice: glow (default; soft orange #ff5800 glow behind the logo), pulse (logo grows up to 4%%), ring (orange #ff5800 ring around the logo widens and brightens), none (static logo)")
     p.add_argument("--logo-size", type=int, default=0, help="Logo size in px (longest side). Default: bar height - 20 (glass: capsule height - 20; 20 px at 1080p, scaled with the output height), so the logo and its effect stay inside the bar; 105 px at 1080p without a bar")
-    p.add_argument("--title-card", default="", help="Optional title card image (PNG; transparency recommended) shown centred at the start, then shrinking down into the bottom bar")
-    p.add_argument("--title-card-duration", type=float, default=6.0, help="Seconds the title card stays fully visible before moving into the bar (default: 6)")
-    p.add_argument("--title-card-transition", type=float, default=None, help="Seconds the title card takes to glide into the bar (default: --bar-slide-duration, or 1 if that is 0)")
+    p.add_argument("--title-card", default="", help="Optional title card shown at the start. An image (PNG; transparency recommended) is shown centred, then shrinks down into the bottom bar. A GIMP file (.xcf) becomes an animated intro: its layers (background, game boxes, channel logo, title) fly in one after another and leave with --title-card-exit (needs ImageMagick). To render only the intro: waveform_argparse.py intro cover.xcf")
+    p.add_argument("--title-card-duration", type=float, default=6.0, help="Seconds before the title card starts to leave (default: 6; for .xcf this includes the ~4 s entrance, which is sped up if it does not fit)")
+    p.add_argument("--title-card-transition", type=float, default=None, help="Seconds the title card takes to glide into the bar (default: --bar-slide-duration, or 1 if that is 0; for .xcf the length of --title-card-exit, default " + str(INTRO_EXIT_DURATION) + ")")
+    p.add_argument("--title-card-exit", default="split", choices=list(INTRO_EXITS), help="How an .xcf title card leaves: 'split' (default; title, logo and boxes fly out, the background panels part like a curtain and uncover the first slide) or 'zoom' (the camera flies through the cover, near layers faster, while it dissolves). Ignored for images, which glide into the bar")
     p.add_argument("--contrast", type=float, default=1.05, help="Slide contrast (1.0 = unchanged, default: 1.05)")
     p.add_argument("--saturation", type=float, default=1.15, help="Slide saturation (1.0 = unchanged, default: 1.15)")
     p.add_argument("--vignette", type=float, default=0.3, help="Vignette strength 0-1 (0 = off, default: 0.3; 0.4 = FFmpeg's default vignette)")
@@ -1775,6 +2344,12 @@ def validate_inputs(args):
     args.logo = os.path.expanduser(args.logo) if args.logo else ""
     if args.title_card and not os.path.isfile(args.title_card):
         die(f"Title card file not found: {args.title_card}")
+    if is_xcf(args.title_card):
+        check_dep("magick")
+        if args.title_card_duration < INTRO_MIN_DURATION:
+            die(f"--title-card-duration must be at least {INTRO_MIN_DURATION:g} s for an .xcf title card")
+        if args.title_card_transition is not None and args.title_card_transition <= 0:
+            die("--title-card-transition must be > 0 for an .xcf title card")
     if args.multi_text:
         args.multi_text = os.path.expanduser(args.multi_text)
         if not os.path.isfile(args.multi_text):
@@ -1907,12 +2482,18 @@ def make_settings(args, audio_duration: float, n_intro_images: int = 0) -> Setti
         zoom_enabled = False
 
     title_trans = args.title_card_transition
-    if title_trans is None:
+    animated = is_xcf(args.title_card)
+    if title_trans is None and animated:
+        title_trans = INTRO_EXIT_DURATION
+    elif title_trans is None:
         title_trans = args.bar_slide_duration if args.bar_slide_duration > 0 else 1.0
     bar_delay = args.bar_slide_in_delay
     if bar_delay is None:
         # With a title card the bar rises exactly while the card glides into it.
+        # An animated card leaves on its own; the bar follows in its second half.
         bar_delay = args.title_card_duration if args.title_card else 3.0
+        if animated:
+            bar_delay += title_trans / 2
 
     S, V = args.bar_slide_duration, args.bar_visible_duration
     image_ranges = ()
@@ -1971,6 +2552,7 @@ def make_settings(args, audio_duration: float, n_intro_images: int = 0) -> Setti
         force_rgba=args.force_rgba,
         title_card=args.title_card, title_card_duration=max(0.0, args.title_card_duration),
         title_card_transition=max(0.0, title_trans),
+        title_card_exit=args.title_card_exit if animated else "glide",
         end_start=max(0.0, audio_duration - args.end_screen) if args.end_screen > 0 else None,
         end_dim=max(0.0, min(1.0, args.end_screen_dim)),
         encoder=resolve_encoder(args.encoder), bitrate=resolve_bitrate(args.bitrate, args.height),
@@ -2007,6 +2589,8 @@ def choose_slide_images(default_images: List[str], needed: int, s: Settings) -> 
 
 
 def main():
+    if sys.argv[1:2] == ["intro"]:
+        return intro_main(sys.argv[2:])
     args = parse_args()
     validate_inputs(args)
 
@@ -2035,12 +2619,13 @@ def main():
 
     tmpdir = tempfile.mkdtemp(prefix="wave_slides_")
     try:
-        with ThreadPoolExecutor(max_workers=1) as logo_pool:
+        with ThreadPoolExecutor(max_workers=2) as logo_pool:
             logo_job = logo_pool.submit(prepare_logo, tmpdir, s, args.audio, ceil(audio_duration * FPS))
+            card_job = logo_pool.submit(prepare_title_card, tmpdir, s)
             slides = prepare_slides(chosen, tmpdir, s)
-            title_card = prepare_title_card(tmpdir, s)
             glass = prepare_glass(tmpdir, s)
             logo = logo_job.result()
+            title_card = card_job.result()
 
         max_per_segment = max(2, args.max_inputs_per_pass or len(slides))
         with ThreadPoolExecutor(max_workers=1) as audio_pool:
