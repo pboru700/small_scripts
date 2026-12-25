@@ -1742,12 +1742,14 @@ INTRO_SUBFRAMES = 8          # motion blur: samples per frame ...
 INTRO_SHUTTER = 0.5          # ... spread over this fraction of the frame
 # Entrance timing (s)
 INTRO_PANELS_AT = 0.15
-INTRO_BOXES_AT = 0.75        # first box; the last one starts INTRO_BOXES_SPREAD later
-INTRO_BOXES_SPREAD = 1.05
+INTRO_BOXES_AT = 0.75        # first box
+INTRO_BOX_INTERVAL = 0.21    # between box starts ...
+INTRO_BOXES_SPREAD = 1.05    # ... shortened so the last starts at most this long after the first
 INTRO_BOX_TIME = 0.60
 INTRO_LOGO_TIME = 0.65
 INTRO_LETTERS_SPREAD = 0.65
 INTRO_LETTER_TIME = 0.45
+INTRO_OVERLAP = 0.05         # logo starts this long before the last box lands, title before the logo does
 INTRO_HOLD = 2.0             # finished cover at the end of a standalone intro
 INTRO_MIN_HOLD = 0.5         # ... at least this long before an exit (else the entrance speeds up)
 # "zoom" exit: extra scale per role at the end; near layers grow faster
@@ -1957,8 +1959,9 @@ def build_intro_scene(path: str):
         print(f"  {role:7} {l['name']}")
 
     n_boxes = roles.count("box")
-    t_logo = INTRO_BOXES_AT + (INTRO_BOXES_SPREAD + INTRO_BOX_TIME - .05 if n_boxes else 0)
-    t_title = t_logo + INTRO_LOGO_TIME - .05
+    boxes_spread = min(INTRO_BOXES_SPREAD, INTRO_BOX_INTERVAL * max(0, n_boxes - 1))
+    t_logo = INTRO_BOXES_AT + (boxes_spread + INTRO_BOX_TIME - INTRO_OVERLAP if n_boxes else 0)
+    t_title = t_logo + INTRO_LOGO_TIME - INTRO_OVERLAP
     # title letters = pieces separated by empty pixel columns
     for l, role in zip(layers, roles):
         if role == "title":
@@ -2005,7 +2008,7 @@ def build_intro_scene(path: str):
             def away(e, alpha, dx=dx, dy=dy, r=turn):    # e: 0 = in place, 1 = outside
                 return dx * e, dy * e, 1 - .12 * e, r * e, alpha
 
-            def enter(t, s=INTRO_BOXES_AT + INTRO_BOXES_SPREAD * order, away=away):
+            def enter(t, s=INTRO_BOXES_AT + boxes_spread * order, away=away):
                 p = progress(t, s, INTRO_BOX_TIME)
                 return away(1 - spring(p, 1.1), float(p > 0))
 
